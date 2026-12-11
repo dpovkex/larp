@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -33,16 +33,18 @@ pub fn timing_probe() {
     if !tracing::enabled!(tracing::Level::TRACE) {
         return;
     }
-    let _ = std::thread::Builder::new().name("larp timing probe".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let at = Instant::now();
-            // SAFETY: plain wait.
-            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
-            let ms = at.elapsed().as_secs_f32() * 1000.0;
-            tracing::trace!(ms, "Sleep(1): took");
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("larp timing probe".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let at = Instant::now();
+                // SAFETY: plain wait.
+                unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+                let ms = at.elapsed().as_secs_f32() * 1000.0;
+                tracing::trace!(ms, "Sleep(1): took");
+            }
+        });
 }
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
@@ -168,10 +170,9 @@ impl HeapRefusal {
                 align,
                 "no free APU device-address range fits the request"
             ),
-            Self::HostAllocator { len_bytes } => tracing::warn!(
-                len_bytes,
-                "host allocator refused APU heap allocation"
-            ),
+            Self::HostAllocator { len_bytes } => {
+                tracing::warn!(len_bytes, "host allocator refused APU heap allocation")
+            }
         }
     }
 }
@@ -230,22 +231,6 @@ fn heap_free(ptr: *mut u8) {
     drop(block);
 }
 
-
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
 /// Whether a `LARP_*` switch, given as the environment would return it, is on.
 #[cfg(test)]
 fn env_switch_on_value(var: Option<&str>) -> bool {
@@ -269,7 +254,251 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+    *ON.get_or_init(crate::settings::audio_lock_on)
+}
+
+/// Opus (`xapu`) and convolution (`chad`) run on their own threads, not on
+/// the title's mixer thread. The F10 row and `settings.ini` key
+/// `audio_async` choose it for the next start (default on).
+/// `LARP_AUDIO_ASYNC=0` keeps the old path, where both finish inside the
+/// call, and wins over the file.
+pub(crate) fn audio_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::settings::audio_async_on();
+        let set_by = if std::env::var_os("LARP_AUDIO_ASYNC").is_some() {
+            "LARP_AUDIO_ASYNC"
+        } else {
+            "menu or default"
+        };
+        tracing::info!(
+            off_mixer = on,
+            set_by,
+            heap_lock = audio_lock(),
+            reverb = reverb_on(),
+            xma_priority = xma_priority(),
+            "audio setup"
+        );
+        on
+    })
+}
+
+/// `LARP_XMA_PRIORITY`, clamped, as the decoder thread uses it.
+fn xma_priority() -> i32 {
+    crate::settings::xma_priority_value()
+}
+
+/// `dsp_reverb` / `LARP_DSP_REVERB`: on unless turned off.
+fn reverb_on() -> bool {
+    crate::settings::dsp_reverb_on()
+}
+
+/// A worker's real state: 0 not connected yet, 1 off the mixer, 2 on it.
+const WORKER_UNKNOWN: u8 = 0;
+const WORKER_OFF_MIXER: u8 = 1;
+const WORKER_ON_MIXER: u8 = 2;
+
+static APU_WORKER: AtomicU8 = AtomicU8::new(WORKER_UNKNOWN);
+static DSP_WORKER: AtomicU8 = AtomicU8::new(WORKER_UNKNOWN);
+
+pub(crate) fn set_apu_worker(off_mixer: bool) {
+    APU_WORKER.store(
+        if off_mixer { WORKER_OFF_MIXER } else { WORKER_ON_MIXER },
+        Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn set_dsp_worker(off_mixer: bool) {
+    DSP_WORKER.store(
+        if off_mixer { WORKER_OFF_MIXER } else { WORKER_ON_MIXER },
+        Ordering::Relaxed,
+    );
+}
+
+fn worker_text(state: u8) -> &'static str {
+    match state {
+        WORKER_OFF_MIXER => "off mixer",
+        WORKER_ON_MIXER => "on mixer",
+        _ => "not connected",
+    }
+}
+
+const PROGRESS_MS: u64 = 10_000;
+const APU_SLOW: Duration = Duration::from_millis(5);
+const DSP_SLOW: Duration = Duration::from_millis(5);
+const XMA_SLOW: Duration = Duration::from_millis(4);
+
+static APU_COMMANDS: AtomicU32 = AtomicU32::new(0);
+static APU_PENDING: AtomicU32 = AtomicU32::new(0);
+static APU_FULL: AtomicU32 = AtomicU32::new(0);
+static APU_MAX_DEPTH: AtomicU32 = AtomicU32::new(0);
+static APU_SLOW_N: AtomicU32 = AtomicU32::new(0);
+static APU_MAX_US: AtomicU64 = AtomicU64::new(0);
+static DSP_SUBMITS: AtomicU32 = AtomicU32::new(0);
+static DSP_OVERLAP: AtomicU32 = AtomicU32::new(0);
+static DSP_MAX_DEPTH: AtomicU32 = AtomicU32::new(0);
+static DSP_SLOW_N: AtomicU32 = AtomicU32::new(0);
+static DSP_MAX_US: AtomicU64 = AtomicU64::new(0);
+static XMA_VOICES: AtomicU32 = AtomicU32::new(0);
+static XMA_SLOW_N: AtomicU32 = AtomicU32::new(0);
+static XMA_BAD: AtomicU32 = AtomicU32::new(0);
+static PROGRESS_AT: AtomicU64 = AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn bump_max_u32(cell: &AtomicU32, value: u32) {
+    let mut seen = cell.load(Ordering::Relaxed);
+    while value > seen {
+        match cell.compare_exchange_weak(seen, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => seen = now,
+        }
+    }
+}
+
+fn bump_max_u64(cell: &AtomicU64, value: u64) {
+    let mut seen = cell.load(Ordering::Relaxed);
+    while value > seen {
+        match cell.compare_exchange_weak(seen, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => seen = now,
+        }
+    }
+}
+
+/// The window shows a queue refusing a command, or a decode, convolution
+/// or XMA pass that ran long. A dequeue that finds nothing is not enough:
+/// the title polls for a result that is not ready yet.
+pub(crate) fn progress_is_behind(
+    queue_full: u32,
+    apu_slow: u32,
+    overlap: u32,
+    dsp_slow: u32,
+    xma_slow: u32,
+) -> bool {
+    queue_full > 0 || apu_slow > 0 || overlap > 0 || dsp_slow > 0 || xma_slow > 0
+}
+
+fn maybe_progress() {
+    let now = clock_ms();
+    let at = PROGRESS_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        let _ = PROGRESS_AT.compare_exchange(0, now + PROGRESS_MS, Ordering::Relaxed, Ordering::Relaxed);
+        return;
+    }
+    if now < at {
+        return;
+    }
+    if PROGRESS_AT
+        .compare_exchange(at, now + PROGRESS_MS, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let pending = APU_PENDING.swap(0, Ordering::Relaxed);
+    let queue_full = APU_FULL.swap(0, Ordering::Relaxed);
+    let apu_slow = APU_SLOW_N.swap(0, Ordering::Relaxed);
+    let overlap = DSP_OVERLAP.swap(0, Ordering::Relaxed);
+    let dsp_slow = DSP_SLOW_N.swap(0, Ordering::Relaxed);
+    let xma_slow = XMA_SLOW_N.swap(0, Ordering::Relaxed);
+    let behind = progress_is_behind(queue_full, apu_slow, overlap, dsp_slow, xma_slow);
+    let opus = worker_text(APU_WORKER.load(Ordering::Relaxed));
+    let convolution = worker_text(DSP_WORKER.load(Ordering::Relaxed));
+    let apu_commands = APU_COMMANDS.swap(0, Ordering::Relaxed);
+    let apu_max_depth = APU_MAX_DEPTH.swap(0, Ordering::Relaxed);
+    let apu_max_ms = APU_MAX_US.swap(0, Ordering::Relaxed) / 1000;
+    let dsp_submits = DSP_SUBMITS.swap(0, Ordering::Relaxed);
+    let dsp_max_depth = DSP_MAX_DEPTH.swap(0, Ordering::Relaxed);
+    let dsp_max_ms = DSP_MAX_US.swap(0, Ordering::Relaxed) / 1000;
+    let xma_voices = XMA_VOICES.load(Ordering::Relaxed);
+    let xma_bad = XMA_BAD.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        behind,
+        opus,
+        convolution,
+        heap_lock = audio_lock(),
+        locked_mb = AUDIO_LOCKED.load(Ordering::Relaxed) >> 20,
+        reverb = reverb_on(),
+        xma_priority = xma_priority(),
+        apu_commands,
+        apu_pending = pending,
+        apu_queue_full = queue_full,
+        apu_max_depth,
+        apu_slow,
+        apu_max_ms,
+        dsp_submits,
+        dsp_overlap = overlap,
+        dsp_max_depth,
+        dsp_slow,
+        dsp_max_ms,
+        xma_voices,
+        xma_slow,
+        xma_bad,
+        "audio, last 10s"
+    );
+}
+
+/// One accepted APU command. `depth` is how many were waiting on the worker,
+/// including this one; 0 on the mixer's own path.
+pub(crate) fn note_apu_submit(depth: u32) {
+    APU_COMMANDS.fetch_add(1, Ordering::Relaxed);
+    bump_max_u32(&APU_MAX_DEPTH, depth);
+    maybe_progress();
+}
+
+/// The title asked for a result before the worker had published one.
+pub(crate) fn note_apu_pending() {
+    APU_PENDING.fetch_add(1, Ordering::Relaxed);
+    maybe_progress();
+}
+
+pub(crate) fn note_apu_full() {
+    APU_FULL.fetch_add(1, Ordering::Relaxed);
+    maybe_progress();
+}
+
+pub(crate) fn note_apu_decode(took: Duration) {
+    let us = took.as_micros() as u64;
+    bump_max_u64(&APU_MAX_US, us);
+    if took >= APU_SLOW {
+        APU_SLOW_N.fetch_add(1, Ordering::Relaxed);
+    }
+    maybe_progress();
+}
+
+/// One convolution command. `overlap` means the previous block of that
+/// stream had not finished. `depth` counts jobs waiting on the worker.
+pub(crate) fn note_dsp_submit(depth: u32, overlap: bool) {
+    DSP_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    bump_max_u32(&DSP_MAX_DEPTH, depth);
+    if overlap {
+        DSP_OVERLAP.fetch_add(1, Ordering::Relaxed);
+    }
+    maybe_progress();
+}
+
+pub(crate) fn note_dsp_convolve(took: Duration) {
+    let us = took.as_micros() as u64;
+    bump_max_u64(&DSP_MAX_US, us);
+    if took >= DSP_SLOW {
+        DSP_SLOW_N.fetch_add(1, Ordering::Relaxed);
+    }
+    maybe_progress();
+}
+
+pub(crate) fn note_xma_pass(active: u32, took: Duration) {
+    XMA_VOICES.store(active, Ordering::Relaxed);
+    if took >= XMA_SLOW {
+        XMA_SLOW_N.fetch_add(1, Ordering::Relaxed);
+    }
+    maybe_progress();
+}
+
+pub(crate) fn note_xma_bad() {
+    XMA_BAD.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
@@ -657,7 +886,10 @@ struct Carries {
     kept: BTreeMap<u64, xma::Carry>,
 }
 
-static CARRIES: Mutex<Carries> = Mutex::new(Carries { next: 1, kept: BTreeMap::new() });
+static CARRIES: Mutex<Carries> = Mutex::new(Carries {
+    next: 1,
+    kept: BTreeMap::new(),
+});
 
 /// The key a marker names, if `bytes` hold one for `channels`.
 fn carry_mark(bytes: &[u8], channels: usize) -> Option<u64> {
@@ -1008,9 +1240,10 @@ impl Xma {
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
-        }));
+        busy.extend(
+            (0..self.slots.len() as u32)
+                .filter(|&i| self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE),
+        );
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -1047,7 +1280,8 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
-        if took.as_millis() >= 4 {
+        note_xma_pass(active, took);
+        if took >= XMA_SLOW {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
@@ -1181,11 +1415,14 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
+        note_xma_bad();
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1327,37 +1564,38 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+        let priority = xma_priority();
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
+        decoder_thread(
+            std::thread::Builder::new()
+                .name("larp XMA decoder".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    let mut busy = Vec::new();
+                    loop {
+                        DIRTY.store(false, Ordering::SeqCst);
+                        #[cfg(feature = "diagnostics")]
+                        voice_log(&xma());
+                        xma().pump(&mut busy);
+                        if DIRTY.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        PARKED.store(true, Ordering::SeqCst);
+                        if !DIRTY.load(Ordering::SeqCst) {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                        PARKED.store(false, Ordering::Release);
                     }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
+                }),
+        )
     }) else {
         return;
     };
@@ -1584,7 +1822,9 @@ extern "system" fn submit(
     static SEEN: AtomicU64 = AtomicU64::new(0);
     if command < 64 {
         let bit = 1u64 << command;
-        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        if SEEN.load(Ordering::Relaxed) & bit == 0
+            && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        {
             tracing::info!(command, "first coprocessor command of this kind");
         }
     }
@@ -1695,6 +1935,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_decode_or_a_full_queue_is_behind_and_an_early_poll_is_not() {
+        assert!(!progress_is_behind(0, 0, 0, 0, 0));
+        assert!(progress_is_behind(1, 0, 0, 0, 0));
+        assert!(progress_is_behind(0, 1, 0, 0, 0));
+        assert!(progress_is_behind(0, 0, 1, 0, 0));
+        assert!(progress_is_behind(0, 0, 0, 1, 0));
+        assert!(progress_is_behind(0, 0, 0, 0, 1));
+    }
+
+    #[test]
     fn audio_lock_is_off_until_asked() {
         assert!(!env_switch_on_value(None));
         assert!(!env_switch_on_value(Some("")));
@@ -1792,7 +2042,10 @@ mod tests {
         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
         let mut state = ApuHeapState::default();
         assert_eq!(ApuHeapGetState(&mut state, 2), S_OK);
-        assert!(state.allocations >= 1 && state.bytes_allocated >= 100, "{state:?}");
+        assert!(
+            state.allocations >= 1 && state.bytes_allocated >= 100,
+            "{state:?}"
+        );
         assert_eq!(ApuHeapGetState(&mut state, 3), E_INVALIDARG);
         assert_eq!(ApuHeapGetState(std::ptr::null_mut(), 1), E_INVALIDARG);
         assert_eq!(size_of::<ApuHeapState>(), 20);
@@ -1831,7 +2084,9 @@ mod tests {
     fn set_context_field(index: u32, word: usize, shift: u32, bits: u32, value: u32) {
         let xma = xma();
         let _ring = lock(&xma.slots[index as usize].ring);
-        xma.context(index).unwrap().set_field(word, shift, bits, value);
+        xma.context(index)
+            .unwrap()
+            .set_field(word, shift, bits, value);
     }
 
     /// Run real decoding while the mixer's read command updates the same
@@ -1847,7 +2102,10 @@ mod tests {
         // SAFETY: the input allocation holds both packets.
         unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2),
+            S_OK
+        );
         let mut voice = queued_voice(0);
         voice.ended = false;
         let state = std::sync::Arc::new(Xma {
@@ -1895,7 +2153,10 @@ mod tests {
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+        };
         let context = state.context(0).unwrap();
         context.set(0, 2 | 1 << 20 | 4 << 22 | 3 << 27);
         // Input 1 size, loop end/start skips, initial skip, 48 kHz stereo;
@@ -1919,11 +2180,19 @@ mod tests {
         assert_eq!(decoding.field(1, 12, 2), 2);
         assert_eq!(decoding.field(1, 17, 3), 5);
         assert_eq!(decoding.field(1, 24, 3), 2);
-        assert_eq!(decoding.field(1, 31, 1), 0, "format reads use the private snapshot");
+        assert_eq!(
+            decoding.field(1, 31, 1),
+            0,
+            "format reads use the private snapshot"
+        );
         assert_eq!(live.field(1, 31, 1), 1, "the mixer's update survives");
         assert_eq!(live.field(9, 0, 5), 1);
         assert_eq!(live.field(0, 20, 1), 0, "decoder change was applied");
-        assert_eq!(live.field(0, 0, 12), 9, "unrelated live fields were not overwritten");
+        assert_eq!(
+            live.field(0, 0, 12),
+            9,
+            "unrelated live fields were not overwritten"
+        );
         assert_eq!(live.field(0, 27, 5), 2);
     }
 
@@ -1931,7 +2200,10 @@ mod tests {
     fn xma_publication_uses_the_live_read_position() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+        };
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22 | 3 << 27);
         context.set(1, 1 << 31);
@@ -1945,7 +2217,11 @@ mod tests {
         let live = context.snapshot(&lock(ring));
         assert_eq!(live.field(0, 27, 5), 0);
         assert_eq!(live.field(9, 0, 5), 1);
-        assert_eq!(live.field(1, 31, 1), 1, "do not lose the mixer's freed space");
+        assert_eq!(
+            live.field(1, 31, 1),
+            1,
+            "do not lose the mixer's freed space"
+        );
         // Publication still marks a ring full when its LIVE positions meet.
         state.advance_read(0, 3);
         publish(context, 4, 0, ring);
@@ -1969,7 +2245,9 @@ mod tests {
             reader.advance_read(0, 1);
             done.send(()).unwrap();
         });
-        let completed = finished.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        let completed = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
         // Always release/join before asserting, so a regression does not
         // leave a thread using the context after its storage is released.
         drop(decoding);
@@ -2005,16 +2283,21 @@ mod tests {
         let mut words = [0u32; 32];
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
-            slots: (0..2).map(|_| Slot {
-                voice: Mutex::new(Some(queued_voice(4))),
-                ring: Mutex::new(Taken::default()),
-                state: AtomicU8::new(SLOT_ACTIVE),
-            }).collect(),
+            slots: (0..2)
+                .map(|_| Slot {
+                    voice: Mutex::new(Some(queued_voice(4))),
+                    ring: Mutex::new(Taken::default()),
+                    state: AtomicU8::new(SLOT_ACTIVE),
+                })
+                .collect(),
         });
         let mut outputs = Vec::new();
         for i in 0..2 {
             let (mut output, mut apu) = (std::ptr::null_mut(), 0);
-            assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2),
+                S_OK
+            );
             outputs.push(output);
             let context = state.context(i).unwrap();
             context.set(0, 4 << 22);
@@ -2028,7 +2311,10 @@ mod tests {
         let worker = std::thread::spawn(move || decoder.pump(&mut Vec::new()));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let first = loop {
-            let produced = state.slots[0].voice.try_lock().ok()
+            let produced = state.slots[0]
+                .voice
+                .try_lock()
+                .ok()
                 .and_then(|v| v.as_ref().map(|v| v.trace.produced));
             if produced.is_some_and(|n| n > 0) || Instant::now() >= deadline {
                 break produced;
@@ -2038,7 +2324,11 @@ mod tests {
         drop(second);
         worker.join().unwrap();
         outputs.into_iter().for_each(|p| ApuFree(p));
-        assert_eq!(first, Some(SAMPLES_PER_BLOCK), "one voice filled before the next got a turn");
+        assert_eq!(
+            first,
+            Some(SAMPLES_PER_BLOCK),
+            "one voice filled before the next got a turn"
+        );
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block
@@ -2201,7 +2491,10 @@ mod tests {
         // Blocks 2, 3 and 0 written (silence), 1 left for the title, and
         // nothing past the ring.
         assert_eq!((write, writable), (1, 0));
-        assert!(ring[0x400..].iter().all(|&b| b == 0x55), "written past the ring");
+        assert!(
+            ring[0x400..].iter().all(|&b| b == 0x55),
+            "written past the ring"
+        );
         let block = |n: usize| &ring[n * 0x100..(n + 1) * 0x100];
         assert!([0, 2, 3].iter().all(|&n| block(n).iter().all(|&b| b == 0)));
         assert!(block(1).iter().all(|&b| b == 0x55));
@@ -2321,7 +2614,10 @@ mod tests {
         // A small buffer in a block of its own, smaller than the whole
         // carry: it used to be refused there, so the carry was never kept.
         let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x100, 0x80, 2), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut overlap, &mut overlap_apu, 0x100, 0x80, 2),
+            S_OK
+        );
         // SAFETY: the buffer just allocated.
         unsafe { overlap.cast::<u8>().write_bytes(0x55, 0x100) };
 
@@ -2362,7 +2658,10 @@ mod tests {
         // SAFETY: the buffer just allocated.
         let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), 0x100) }.to_vec();
         assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
-        assert!(kept[CARRY_MARK_BYTES..].iter().all(|&b| b == 0x55), "written past the marker");
+        assert!(
+            kept[CARRY_MARK_BYTES..].iter().all(|&b| b == 0x55),
+            "written past the marker"
+        );
 
         // The next context, given the same buffer, goes on from it; once.
         let mut next = [0u32; 16];
@@ -2371,7 +2670,10 @@ mod tests {
         following.set(8, overlap_apu);
         let following = following.snapshot(&lock(&ring));
         assert!(resume_carry(following, 1, following.rate()).is_some());
-        assert!(resume_carry(following, 1, following.rate()).is_none(), "gone on from once");
+        assert!(
+            resume_carry(following, 1, following.rate()).is_none(),
+            "gone on from once"
+        );
         // A context of other channels does not take it.
         assert!(save_carry(decoding.words, voice.decoder.as_ref().unwrap()));
         assert!(resume_carry(following, 2, 48_000).is_none());
@@ -2383,7 +2685,10 @@ mod tests {
         // SAFETY: both buffers are 0x100 bytes.
         unsafe { std::ptr::copy_nonoverlapping(overlap.cast::<u8>(), copy.cast::<u8>(), 0x100) };
         let following = overlap_context(copy_apu);
-        assert!(resume_carry(following, 1, following.rate()).is_some(), "went on from the copy");
+        assert!(
+            resume_carry(following, 1, following.rate()).is_some(),
+            "went on from the copy"
+        );
         ApuFree(input);
         ApuFree(overlap);
         ApuFree(copy);
@@ -2628,7 +2933,10 @@ mod tests {
     fn step_copies_wrapped_pcm_ring_via_as_slices() {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2),
+            S_OK
+        );
 
         let mut words = [0u32; 16];
         let context = Context(words.as_mut_ptr());
@@ -2655,7 +2963,10 @@ mod tests {
             pcm.push_back((i - 64) * 10);
         }
         let (s0, s1) = pcm.as_slices();
-        assert!(!s0.is_empty() && !s1.is_empty(), "expected wrapped VecDeque slices");
+        assert!(
+            !s0.is_empty() && !s1.is_empty(),
+            "expected wrapped VecDeque slices"
+        );
 
         let mut voice = Voice {
             decoder: None,

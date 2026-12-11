@@ -382,7 +382,16 @@ fn env_with(
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => switch_value(&text),
+        | Target::WeatherFix
+        | Target::AudioAsync
+        | Target::DspReverb
+        | Target::AudioLock => switch_value(&text),
+        Target::XmaPriority => text
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|v| (-2..=2).contains(v))
+            .map(|v| v as f64),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -458,7 +467,11 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::WeatherFix
+        | Target::AudioAsync
+        | Target::DspReverb
+        | Target::AudioLock => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::XmaPriority => "-2, -1, 0, 1, 2".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -496,6 +509,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::AudioAsync | Target::DspReverb | Target::XmaPriority | Target::AudioLock => {}
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -554,6 +568,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::AudioAsync | Target::DspReverb | Target::XmaPriority | Target::AudioLock => String::new(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -734,6 +749,71 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// Whether Opus and convolution run off the mixer thread. The file's
+/// `audio_async` (default on); `LARP_AUDIO_ASYNC`, once settings are loaded,
+/// wins over the file. Before that load, only the variable is read.
+pub(crate) fn audio_async_on() -> bool {
+    let guard = state();
+    if let Some(s) = guard.as_ref()
+        && let Some(opt) = s.opts.iter().find(|o| o.def.key == "audio_async")
+    {
+        return opt.written().is_none_or(|v| v >= 0.5);
+    }
+    !std::env::var("LARP_AUDIO_ASYNC").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Convolution reverb. The file's `dsp_reverb` (default on); `LARP_DSP_REVERB`
+/// wins over the file once settings are loaded.
+pub(crate) fn dsp_reverb_on() -> bool {
+    let guard = state();
+    if let Some(s) = guard.as_ref()
+        && let Some(opt) = s.opts.iter().find(|o| o.def.key == "dsp_reverb")
+    {
+        return opt.written().is_none_or(|v| v >= 0.5);
+    }
+    !std::env::var("LARP_DSP_REVERB").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// APU heap lock. The file's `audio_lock` (default off); `LARP_AUDIO_LOCK`
+/// wins over the file once settings are loaded.
+pub(crate) fn audio_lock_on() -> bool {
+    let guard = state();
+    if let Some(s) = guard.as_ref()
+        && let Some(opt) = s.opts.iter().find(|o| o.def.key == "audio_lock")
+    {
+        return opt.written().is_some_and(|v| v >= 0.5);
+    }
+    std::env::var("LARP_AUDIO_LOCK").ok().is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// XMA decoder priority, −2 to 2. The file's `xma_priority` (default 1);
+/// `LARP_XMA_PRIORITY` wins over the file once settings are loaded.
+pub(crate) fn xma_priority_value() -> i32 {
+    let guard = state();
+    if let Some(s) = guard.as_ref()
+        && let Some(opt) = s.opts.iter().find(|o| o.def.key == "xma_priority")
+    {
+        return opt.written().map(|v| v as i32).unwrap_or(1).clamp(-2, 2);
+    }
+    std::env::var("LARP_XMA_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(1, |p| p.clamp(-2, 2))
+}
+
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -1137,6 +1217,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::AudioAsync
+            | Target::DspReverb
+            | Target::XmaPriority
+            | Target::AudioLock
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1191,6 +1275,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::AudioAsync
+            | Target::DspReverb
+            | Target::XmaPriority
+            | Target::AudioLock
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1804,6 +1892,31 @@ mod tests {
             for junk in ["", "2", "maybe", "0.5"] {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_sound_tab_variables_take_the_same_values_as_the_environment() {
+        const REV: &str = "LARP_TEST_DSP_REVERB";
+        assert_eq!(from_env("dsp_reverb", REV, "0"), Some(0.0));
+        assert_eq!(from_env("dsp_reverb", REV, "on"), Some(1.0));
+        const LOCK: &str = "LARP_TEST_AUDIO_LOCK";
+        assert_eq!(from_env("audio_lock", LOCK, "off"), Some(0.0));
+        assert_eq!(from_env("audio_lock", LOCK, "1"), Some(1.0));
+        const PRI: &str = "LARP_TEST_XMA_PRIORITY";
+        assert_eq!(from_env("xma_priority", PRI, "1"), Some(1.0));
+        assert_eq!(from_env("xma_priority", PRI, "-2"), Some(-2.0));
+        assert_eq!(from_env("xma_priority", PRI, "3"), None);
+    }
+
+    #[test]
+    fn the_audio_threads_switch_takes_off_and_on_from_its_variable() {
+        const VAR: &str = "LARP_TEST_AUDIO_ASYNC";
+        for off in ["0", "off", "false", "no"] {
+            assert_eq!(from_env("audio_async", VAR, off), Some(0.0), "{off}");
+        }
+        for on in ["1", "on", "true", "yes"] {
+            assert_eq!(from_env("audio_async", VAR, on), Some(1.0), "{on}");
         }
     }
 

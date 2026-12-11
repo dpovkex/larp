@@ -80,6 +80,15 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// Opus decode and convolution on their own threads (`larp_hle`
+    /// `audio::audio_async`): 0 on the mixer thread, 1 on larp's threads.
+    AudioAsync,
+    /// Convolution reverb (`LARP_DSP_REVERB`): 0 dry, 1 on.
+    DspReverb,
+    /// XMA decoder thread priority offset (`LARP_XMA_PRIORITY`), −2 to 2.
+    XmaPriority,
+    /// Lock APU heap pages (`LARP_AUDIO_LOCK`): 0 off, 1 on.
+    AudioLock,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -115,6 +124,10 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
+            Target::AudioAsync => Some("on"),
+            Target::DspReverb => Some("on"),
+            Target::XmaPriority => Some("1"),
+            Target::AudioLock => Some("off"),
         }
     }
 
@@ -137,6 +150,10 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::AudioAsync
+            | Target::DspReverb
+            | Target::XmaPriority
+            | Target::AudioLock
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -235,6 +252,7 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const XMA_PRIORITY: &[Choice] = &[c("-2", -2.0), c("-1", -1.0), c("0", 0.0), c("1", 1.0), c("2", 2.0)];
 /// The title's quality levels offered in the file and menu. Its enum table
 /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
 /// [`QUALITY_EXTRA`] so they are named when read from the title without
@@ -635,6 +653,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "audio_async",
+        page: Page::Picture,
+        label: "Separate audio threads",
+        about: "Music (Opus) and reverb run on their own threads instead of the game's audio thread. That is what removes the crackle when the audio thread runs out of time on one core. On by default.",
+        target: Target::AudioAsync,
+        choices: SWITCH,
+        when: When::Start("the audio workers are started once, when the game connects"),
+        env: Some("LARP_AUDIO_ASYNC"),
+    },
+    Setting {
+        key: "dsp_reverb",
+        page: Page::Picture,
+        label: "Reverb",
+        about: "Convolution reverb. Off passes the dry signal through and changes the sound. On by default.",
+        target: Target::DspReverb,
+        choices: SWITCH,
+        when: When::Start("the audio workers are started once, when the game connects"),
+        env: Some("LARP_DSP_REVERB"),
+    },
+    Setting {
+        key: "xma_priority",
+        page: Page::Picture,
+        label: "XMA priority",
+        about: "Priority of the XMA decoder thread, from -2 to 2. 1 is above normal.",
+        target: Target::XmaPriority,
+        choices: XMA_PRIORITY,
+        when: When::Start("the audio workers are started once, when the game connects"),
+        env: Some("LARP_XMA_PRIORITY"),
+    },
+    Setting {
+        key: "audio_lock",
+        page: Page::Picture,
+        label: "Keep audio memory resident",
+        about: "Locks the audio heap in RAM, up to 1 GB, so a long session does not crackle when those pages have been swapped out. Off by default.",
+        target: Target::AudioLock,
+        choices: SWITCH,
+        when: When::Start("the audio workers are started once, when the game connects"),
+        env: Some("LARP_AUDIO_LOCK"),
     },
     Setting {
         key: "scaling_mode",
