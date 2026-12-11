@@ -133,6 +133,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
+    (
+        "look.tab.sound",
+        &[(
+            "look.section.audio",
+            &["audio_async", "dsp_reverb", "xma_priority", "audio_lock"],
+        )],
+    ),
 ];
 
 /// The untested options' tabs, by their keys.
@@ -1930,6 +1937,37 @@ mod tests {
                 "{key} has no row"
             );
         }
+    }
+
+    #[test]
+    fn the_sound_tab_has_the_four_audio_rows_at_the_defaults_that_cleared_the_crackle() {
+        let sound = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.sound").expect("sound tab");
+        let frames = LAYOUT.iter().position(|(tab, _)| *tab == "look.tab.frames").expect("frames tab");
+        let sound_at = LAYOUT.iter().position(|(tab, _)| *tab == "look.tab.sound").expect("sound tab");
+        assert_eq!(sound_at, frames + 1);
+        assert!(LAYOUT.iter().filter(|(tab, _)| *tab == "look.tab.display").all(|(_, sections)| {
+            sections.iter().all(|(title, _)| *title != "look.section.audio")
+        }));
+        let section = sound.1.iter().find(|(title, _)| *title == "look.section.audio").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["audio_async", "dsp_reverb", "xma_priority", "audio_lock"][..]));
+        let expect = [
+            ("audio_async", Some("LARP_AUDIO_ASYNC"), Some("on")),
+            ("dsp_reverb", Some("LARP_DSP_REVERB"), Some("on")),
+            ("xma_priority", Some("LARP_XMA_PRIORITY"), Some("1")),
+            ("audio_lock", Some("LARP_AUDIO_LOCK"), Some("off")),
+        ];
+        for (key, env, default) in expect {
+            let setting = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(setting.when, larp_game::settings::When::Start(_)), "{key}");
+            assert_eq!(setting.env, env, "{key}");
+            assert_eq!(setting.target.layer_default(), default, "{key}");
+            assert!(!setting.target.in_block(), "{key}");
+            for suffix in ["label", "about"] {
+                let text_key = format!("setting.{key}.{suffix}");
+                assert_ne!(larp_core::i18n::text(&text_key), text_key, "{text_key} has no text");
+            }
+        }
+        assert_ne!(larp_core::i18n::text("look.tab.sound"), "look.tab.sound");
     }
 
     #[test]

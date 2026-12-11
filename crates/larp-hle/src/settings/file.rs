@@ -231,6 +231,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        "the audio workers are started once, when the game connects" => "setting.start_reason.audio_threads",
         _ => return None,
     };
     Some(key)
@@ -455,6 +456,10 @@ mod tests {
             (
                 "the experimental HUD frame reset is unavailable",
                 "setting.start_reason.hud_reset",
+            ),
+            (
+                "the audio workers are started once, when the game connects",
+                "setting.start_reason.audio_threads",
             ),
         ] {
             assert!(
